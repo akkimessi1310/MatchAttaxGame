@@ -3,7 +3,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
-const { Redis } = require('@upstash/redis');
+const { Pool } = require('pg');
 
 const app = express();
 app.use(cors());
@@ -14,11 +14,35 @@ app.get('/ping', (req, res) => res.status(200).send('Server is awake!'));
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
-// Upstash Redis Client
-const redis = new Redis({
-  url: process.env.UPSTASH_REDIS_REST_URL,
-  token: process.env.UPSTASH_REDIS_REST_TOKEN,
+// ==========================================
+// NEON POSTGRES CONNECTION & TABLE INIT
+// ==========================================
+const pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    idleTimeoutMillis: 30000,       // Close idle clients before Neon auto-suspends (5 mins)
+    connectionTimeoutMillis: 15000, // Allow enough time for Neon cold-start wake-up
+    max: 10
 });
+
+// Prevent unhandled idle-client errors from crashing the server when Neon scales to zero
+pool.on('error', (err) => {
+    console.error('Neon Postgres idle client error (safe to ignore on scale-to-zero):', err.message);
+});
+
+const dbReady = (async () => {
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS matchattax_rooms (
+                room_id TEXT PRIMARY KEY,
+                state JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        `);
+        console.log('✅ Neon Postgres connected & matchattax_rooms table ready');
+    } catch (err) {
+        console.error('❌ Failed to initialize Neon Postgres table:', err);
+    }
+})();
 
 const UEFA_CLUBS = [
     "AEK Athens", "Arsenal", "Aston Villa", "Atlético Madrid", "Barcelona", "Bayern Munich", "Bodø/Glimt", "Borussia Dortmund", "Club Brugge", "Como", "Fenerbahçe", "Feyenoord", "Galatasaray", "Inter Milan (Lombardia FC)", "LASK", "Lens", "Lille", "Liverpool", "Manchester City", "Manchester United", "Napoli", "Paris Saint-Germain", "Porto", "PSV Eindhoven", "RB Leipzig", "Real Betis", "Real Madrid", "Roma", "Shakhtar Donetsk", "Slavia Prague", "Sporting CP", "VfB Stuttgart", "Viking", "Villarreal",
@@ -30,28 +54,38 @@ const RARITY_TIERS = ["Base Card", "Man of the Match", "Wildcard", "All-Action H
 const RARITY_WEIGHTS = [32.0, 15.0, 10.0, 10.0, 8.0, 8.0, 6.0, 5.0, 4.0, 2.0];
 
 // ==========================================
-// STATE MANAGEMENT & REDIS HELPERS
+// STATE MANAGEMENT & NEON DB HELPERS
 // ==========================================
 const activeGames = {}; // Maps roomId -> { state: gameStateObject, timer: intervalObject }
 const socketToRoom = {}; // Maps socket.id -> roomId
 const socketToManager = {}; // Maps socket.id -> managerName
 
-async function saveGameToRedis(roomId) {
-    if (activeGames[roomId]) {
-        try {
-            // Save state with 24-hour expiration
-            await redis.set(`matchattax:${roomId}`, activeGames[roomId].state, { ex: 86400 });
-        } catch (err) {
-            console.error(`Error saving room ${roomId} to Redis:`, err);
-        }
+async function saveGameToDB(roomId) {
+    if (!activeGames[roomId]) return;
+    try {
+        await dbReady;
+        await pool.query(
+            `INSERT INTO matchattax_rooms (room_id, state, updated_at)
+             VALUES ($1, $2::jsonb, NOW())
+             ON CONFLICT (room_id)
+             DO UPDATE SET state = EXCLUDED.state, updated_at = NOW();`,
+            [roomId, JSON.stringify(activeGames[roomId].state)]
+        );
+    } catch (err) {
+        console.error(`Error saving room ${roomId} to Neon:`, err.message);
     }
 }
 
-async function loadGameFromRedis(roomId) {
+async function loadGameFromDB(roomId) {
     try {
-        return await redis.get(`matchattax:${roomId}`);
+        await dbReady;
+        const result = await pool.query(
+            `SELECT state FROM matchattax_rooms WHERE room_id = $1;`,
+            [roomId]
+        );
+        return result.rows.length > 0 ? result.rows[0].state : null;
     } catch (err) {
-        console.error(`Error loading room ${roomId} from Redis:`, err);
+        console.error(`Error loading room ${roomId} from Neon:`, err.message);
         return null;
     }
 }
@@ -135,7 +169,7 @@ function checkDraftEnd(roomId) {
         clearInterval(game.timer);
         game.state.auctionStatus = "Completed";
         io.to(roomId).emit('updateState', game.state);
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
         return true;
     }
     return false;
@@ -167,7 +201,7 @@ function pauseDraftTimer(roomId) {
         clearInterval(game.timer);
         game.state.isTimerPaused = true;
         io.to(roomId).emit('updateState', game.state); 
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
     }
 }
 
@@ -191,7 +225,7 @@ function autoDraftPunishment(roomId, mgrName) {
     });
     
     io.to(roomId).emit('updateState', game.state);
-    saveGameToRedis(roomId);
+    saveGameToDB(roomId);
     advanceDraftTurn(roomId);
 }
 
@@ -216,7 +250,7 @@ function advanceDraftTurn(roomId) {
             game.state.auctionStatus = "Completed";
             clearInterval(game.timer);
             io.to(roomId).emit('updateState', game.state);
-            saveGameToRedis(roomId);
+            saveGameToDB(roomId);
             return;
         }
 
@@ -231,7 +265,7 @@ function advanceDraftTurn(roomId) {
             game.state.activeDraftManager = mgrName;
             found = true;
             io.to(roomId).emit('updateState', game.state);
-            saveGameToRedis(roomId);
+            saveGameToDB(roomId);
             
             if (mgr.isOnline === false) {
                 pauseDraftTimer(roomId);
@@ -246,7 +280,7 @@ function advanceDraftTurn(roomId) {
         game.state.auctionStatus = "Completed";
         clearInterval(game.timer);
         io.to(roomId).emit('updateState', game.state);
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
     }
 }
 
@@ -294,7 +328,7 @@ function resolveAuction(roomId) {
         game.state.auctionStatus = "Completed";
     }
     io.to(roomId).emit('updateState', game.state);
-    saveGameToRedis(roomId);
+    saveGameToDB(roomId);
 }
 
 function checkAuctionEndEarly(roomId) {
@@ -333,21 +367,21 @@ io.on('connection', (socket) => {
         socket.emit('roomCreated', roomId);
         io.to(roomId).emit('updateState', activeGames[roomId].state);
 
-        // Save to Redis asynchronously in the background
-        saveGameToRedis(roomId);
+        // Save to Neon asynchronously in the background
+        saveGameToDB(roomId);
     });
 
     socket.on('joinRoom', async (roomId) => {
-        if(!roomId) return;
+        if (!roomId) return;
         roomId = roomId.toUpperCase();
 
-        // If server was sleeping or reset memory, fetch room from Redis
+        // If server was sleeping or reset memory, fetch room from Neon
         if (!activeGames[roomId]) {
-            const savedState = await loadGameFromRedis(roomId);
+            const savedState = await loadGameFromDB(roomId);
             if (savedState) {
                 activeGames[roomId] = { state: savedState, timer: null };
             } else {
-                return socket.emit('auctionError', "Room not found or has expired!");
+                return socket.emit('auctionError', "Room not found!");
             }
         }
         
@@ -361,9 +395,9 @@ io.on('connection', (socket) => {
         if (!roomId) return;
         roomId = roomId.toUpperCase();
 
-        // Restore room from Redis if missing
+        // Restore room from Neon if missing from server memory
         if (!activeGames[roomId]) {
-            const savedState = await loadGameFromRedis(roomId);
+            const savedState = await loadGameFromDB(roomId);
             if (savedState) activeGames[roomId] = { state: savedState, timer: null };
         }
 
@@ -377,7 +411,7 @@ io.on('connection', (socket) => {
                 socketToManager[socket.id] = mgrName;
                 game.state.managers[mgrName].isOnline = true; 
                 
-                if(!game.state.host) game.state.host = mgrName;
+                if (!game.state.host) game.state.host = mgrName;
 
                 if (game.state.activeDraftManager === mgrName && game.state.isTimerPaused) {
                     startDraftTimer(roomId, game.state.draftTimeLeft);
@@ -404,14 +438,14 @@ io.on('connection', (socket) => {
                     pauseDraftTimer(roomId);
                 }
                 io.to(roomId).emit('updateState', game.state);
-                saveGameToRedis(roomId);
+                saveGameToDB(roomId);
             }
             
             if (game.state.host === mgrName) {
                 const remainingOnline = Object.keys(game.state.managers).find(name => game.state.managers[name].isOnline);
-                if(remainingOnline) {
+                if (remainingOnline) {
                     game.state.host = remainingOnline;
-                    saveGameToRedis(roomId);
+                    saveGameToDB(roomId);
                 }
             }
         }
@@ -437,7 +471,7 @@ io.on('connection', (socket) => {
             
             socket.emit('managerRegistered', data.name);
             io.to(roomId).emit('updateState', game.state);
-            saveGameToRedis(roomId);
+            saveGameToDB(roomId);
         }
     });
 
@@ -465,7 +499,7 @@ io.on('connection', (socket) => {
         clearInterval(game.timer);
         
         io.to(roomId).emit('updateState', game.state);
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
     });
 
     socket.on('startGame', ({ roomId, mode, system }) => {
@@ -495,7 +529,7 @@ io.on('connection', (socket) => {
             const round1Players = game.state.turnOrder.slice(numByes);
             
             let matchups = [];
-            for(let i=0; i<round1Players.length; i+=2) {
+            for (let i = 0; i < round1Players.length; i += 2) {
                 if (round1Players[i+1]) matchups.push([round1Players[i], round1Players[i+1]]);
             }
             game.state.bracket = { totalPlayers: mgrCount, byes: byePlayers, round1: matchups };
@@ -512,7 +546,7 @@ io.on('connection', (socket) => {
             game.state.currentTurnIndex = 0;
             io.to(roomId).emit('updateState', game.state);
         }
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
     });
 
     socket.on('submitPlayerEntry', ({ roomId, ...playerData }) => {
@@ -570,7 +604,7 @@ io.on('connection', (socket) => {
             });
             
             io.to(roomId).emit('updateState', game.state);
-            saveGameToRedis(roomId);
+            saveGameToDB(roomId);
             advanceDraftTurn(roomId);
 
         } else {
@@ -580,7 +614,7 @@ io.on('connection', (socket) => {
                 Value: parseInt(rawVal) || 1000000, highestBid: 0, highestBidder: null, timeLeft: 180, passedManagers: []
             };
             io.to(roomId).emit('updateState', game.state);
-            saveGameToRedis(roomId);
+            saveGameToDB(roomId);
 
             clearInterval(game.timer);
             game.timer = setInterval(() => {
@@ -604,7 +638,7 @@ io.on('connection', (socket) => {
         
         mgr.isDraftPassed = isPassing;
         io.to(roomId).emit('updateState', game.state);
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
         
         if (isPassing && game.state.activeDraftManager === mgrName) advanceDraftTurn(roomId);
         else checkDraftEnd(roomId);
@@ -658,7 +692,7 @@ io.on('connection', (socket) => {
         if (game && game.state.managers[mgrName] && game.state.managers[mgrName].Roster[playerIndex]) {
             game.state.managers[mgrName].Roster[playerIndex].isStarting = isStarting;
             io.to(roomId).emit('updateState', game.state);
-            saveGameToRedis(roomId);
+            saveGameToDB(roomId);
         }
     });
 
@@ -688,8 +722,9 @@ io.on('connection', (socket) => {
         if (game.state.activeDraftManager === targetName) advanceDraftTurn(roomId);
         
         io.to(roomId).emit('updateState', game.state);
-        saveGameToRedis(roomId);
+        saveGameToDB(roomId);
     });
 });
 
-server.listen(4000, () => console.log('✅ Interactive Engine running on port 4000'));
+const PORT = process.env.PORT || 4000;
+server.listen(PORT, () => console.log(`✅ Interactive Engine running on port ${PORT}`));
